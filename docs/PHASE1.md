@@ -13,7 +13,7 @@ To go back at any moment: open that release, browse the repository at that point
 
 ## The migration
 
-`supabase/migrations/0001_init.sql`, 804 lines, independently reviewed and corrected, with three decisions applied on top of the review:
+`supabase/migrations/0001_init.sql`, 813 lines, independently reviewed and corrected, with three decisions applied on top of the review:
 
 1. Hidden exhibits are admin-only for phase 1. The discovery-driven unlock is removed rather than left as dead code, so the Secret Room opens only by an admin grant or by a milestone the owner records.
 2. A sealed capsule keeps its private words in `capsule_bodies`. See the writing rule below.
