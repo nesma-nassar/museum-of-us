@@ -80,6 +80,25 @@ export const store = SUPABASE.isConfigured ? storeSupabase : localStore;
 
 Until then the switch does not exist in the repo, so the live site cannot half-migrate by accident.
 
+## Do not run this yet
+
+The migration is waiting on an independent security review. Her instruction is that it is not run in her project until those findings are applied. This note goes away when that review is done.
+
+## Anti-spam on membership requests (her decision, implemented)
+
+Four layers, all but the first enforced by the database:
+
+1. Honeypot: the form carries a hidden field named `trap`. A person never fills it. A bot that fills every field gets a silent no-op (the trigger returns null, nothing is stored, nothing is revealed).
+2. One pending request per email: a partial unique index, plus a silent skip in the trigger when one is already waiting. Asking twice looks identical to asking once.
+3. Rate limits, server side, keyed on a hash of the forwarded address and on the email: three requests per address per hour, five per source per hour. The address itself is never stored, only a SHA-256 hash.
+4. Manual approval stays mandatory: a request is only a request. No account is approved without her.
+
+The "Who invited you?" field stays optional free text, as she asked. It is never matched exactly, because people write names differently.
+
+## What the public landing page may show (her decision, implemented)
+
+`museum_stats()` returns three numbers and nothing else: published exhibits, approved members, active rooms. It excludes hidden pieces, the Secret Room, and every demo exhibit. It exposes no names, no titles, no media and no personal data. It is the only database function an anonymous visitor may call.
+
 ## Decisions recorded from her review
 
 - Keep all eight original rooms, with their identity and content, and add the new rooms beside them. Nothing is merged or dropped.
@@ -88,3 +107,12 @@ Until then the switch does not exist in the repo, so the live site cannot half-m
 - Secret Room: hybrid. Hidden-exhibit discovery and milestones unlock it, and an admin can grant or revoke it by hand. All of it enforced by RLS and triggers, not by the front end.
 - Her account is the single super admin. Nobody reads private content before approval.
 - Each phase is tested before the next, and nothing breaking goes live without her approval.
+- Membership requests: honeypot, server-side rate limits, optional inviter name, no duplicate pending request per email. Approval is always hers.
+- Public landing page: aggregated real numbers only, demo content excluded.
+
+## Plain-language notes for the reviewer
+
+- This file creates objects and inserts eleven room rows. It deletes nothing. Re-running it replaces only its own policies, triggers and functions, so it is safe to run twice.
+- It enables row level security on thirteen tables. A table with RLS on and no matching policy returns nothing, which is the safe direction to fail.
+- The only statements that could surprise: `revoke all on function ... from public` (Postgres gives new functions to PUBLIC by default, and these helpers must not be callable anonymously), and the partial unique index on pending requests, which fails to build only if duplicate pending rows already exist (they cannot, on a fresh project).
+- Known limits worth a reviewer's eye: the duplicate check in the trigger has a small race with the unique index under concurrent inserts, so a duplicate arriving at the same instant surfaces as a generic error rather than a silent skip. `reports.target_id` is a plain uuid with no foreign key, because a report can point at four different tables. `discoveries` lets a member record a find for any exhibit id, but hidden exhibit ids are not readable by members, so there is nothing to guess from.
