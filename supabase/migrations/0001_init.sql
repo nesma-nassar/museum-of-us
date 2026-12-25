@@ -9,6 +9,11 @@
 --
 -- Nothing here trusts the client. Every read and write is gated by RLS and by
 -- the helper functions below, which read the caller's row in public.profiles.
+--
+-- Nothing in this file deletes data. It creates objects, replaces its own
+-- policies and triggers if it is run twice, and inserts the eleven room rows.
+-- The only delete anywhere is a commented example for removing demo content
+-- later, and it is not executed.
 -- ============================================================================
 
 create extension if not exists pgcrypto;
@@ -75,10 +80,24 @@ create table if not exists public.membership_requests (
   user_id uuid references public.profiles (id) on delete set null,
   decided_by uuid references public.profiles (id) on delete set null,
   decided_at timestamptz,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  -- Anti-spam. `trap` is a hidden form field that a person never fills and a
+  -- bot usually does. `source_hash` is written by the trigger below from the
+  -- request headers, never by the client.
+  trap text,
+  source_hash text
 );
 
 create index if not exists membership_requests_status_idx on public.membership_requests (status, created_at desc);
+create index if not exists membership_requests_email_idx on public.membership_requests (lower(email::text));
+create index if not exists membership_requests_source_idx on public.membership_requests (source_hash, created_at desc);
+
+-- One pending request per email address. Re-asking while a request is already
+-- waiting is silently ignored by the trigger, so nobody can tell whether an
+-- address has asked before.
+create unique index if not exists membership_requests_one_pending
+  on public.membership_requests (lower(email::text))
+  where status = 'pending';
 
 -- ------------------------------------------------------------------ rooms ---
 -- The eight original rooms keep their slugs and identity, and the new rooms
@@ -285,15 +304,33 @@ returns boolean language sql stable security definer set search_path = public as
 $$;
 
 -- Public landing page needs a few numbers without exposing a single exhibit.
+-- The only thing an anonymous visitor can read: three numbers, aggregated,
+-- with demo content and the Secret Room left out. No names, no titles, no
+-- media, nothing personal.
 create or replace function public.museum_stats()
 returns json language sql stable security definer set search_path = public as $$
   select json_build_object(
-    'exhibits', (select count(*) from public.exhibits where not is_hidden),
+    'exhibits', (
+      select count(*) from public.exhibits
+      where not is_hidden and not is_demo and room_slug <> 'secret-room'
+    ),
     'members', (select count(*) from public.profiles where status = 'approved'),
-    'rooms', (select count(*) from public.rooms where is_active),
-    'demo_exhibits', (select count(*) from public.exhibits where is_demo)
+    'rooms', (
+      select count(*) from public.rooms
+      where is_active and slug <> 'secret-room'
+    )
   );
 $$;
+
+-- Postgres grants EXECUTE on a new function to PUBLIC by default, which would
+-- expose these helpers to anonymous callers. Close that, then open only what
+-- each role actually needs. (The trigger functions are revoked at the very
+-- end of this file, once they exist.)
+revoke all on function public.is_member() from public;
+revoke all on function public.is_admin() from public;
+revoke all on function public.is_super_admin() from public;
+revoke all on function public.has_secret_access() from public;
+revoke all on function public.museum_stats() from public;
 
 grant execute on function public.museum_stats() to anon, authenticated;
 grant execute on function public.is_member() to authenticated;
@@ -348,14 +385,17 @@ begin
   end if;
 
   if public.is_admin() then
-    new.role := old.role;                 -- admins cannot change roles
-    new.secret_room_access := new.secret_room_access;  -- but may grant the Secret Room
+    -- An admin may approve, suspend or grant the Secret Room, but may not
+    -- change anyone's role. Only a super admin can create another admin.
+    new.role := old.role;
+    new.joined_at := old.joined_at;
     return new;
   end if;
 
   new.role := old.role;
   new.status := old.status;
   new.secret_room_access := old.secret_room_access;
+  new.joined_at := old.joined_at;
   return new;
 end $$;
 
@@ -380,6 +420,75 @@ end $$;
 drop trigger if exists exhibits_guard on public.exhibits;
 create trigger exhibits_guard before update on public.exhibits
   for each row execute function public.guard_exhibit_fields();
+
+-- Membership requests: honeypot, rate limits and duplicate protection, all
+-- server side. A skipped row returns silently, so a bot learns nothing and a
+-- person who asks twice simply sees the same thank-you.
+create or replace function public.guard_membership_request()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  ip text;
+  recent_email integer;
+  recent_source integer;
+begin
+  -- 1. Honeypot: the form hides this field; a person leaves it empty.
+  if new.trap is not null and length(btrim(new.trap)) > 0 then
+    return null;
+  end if;
+
+  new.email := lower(btrim(new.email::text))::citext;
+  new.source_hash := null;   -- never trust a value the client sent
+  new.invited_by := nullif(btrim(coalesce(new.invited_by, '')), '');
+  new.message := nullif(btrim(coalesce(new.message, '')), '');
+
+  -- 2. One pending request per address, silently.
+  if exists (
+    select 1 from public.membership_requests r
+    where lower(r.email::text) = lower(new.email::text) and r.status = 'pending'
+  ) then
+    return null;
+  end if;
+
+  -- 3. Where the request came from. PostgREST passes the request headers in;
+  --    we keep a hash, never the address itself.
+  begin
+    ip := split_part(
+      coalesce(current_setting('request.headers', true)::json ->> 'x-forwarded-for', ''),
+      ',', 1
+    );
+  exception when others then
+    ip := null;
+  end;
+
+  if ip is not null and length(btrim(ip)) > 0 then
+    new.source_hash := encode(digest(btrim(ip), 'sha256'), 'hex');
+  end if;
+
+  -- 4. Rate limits: three requests per address per hour, five per source.
+  select count(*) into recent_email
+  from public.membership_requests r
+  where lower(r.email::text) = lower(new.email::text)
+    and r.created_at > now() - interval '1 hour';
+  if recent_email >= 3 then
+    return null;
+  end if;
+
+  if new.source_hash is not null then
+    select count(*) into recent_source
+    from public.membership_requests r
+    where r.source_hash = new.source_hash
+      and r.created_at > now() - interval '1 hour';
+    if recent_source >= 5 then
+      return null;
+    end if;
+  end if;
+
+  return new;
+end $$;
+
+drop trigger if exists membership_requests_guard on public.membership_requests;
+create trigger membership_requests_guard before insert on public.membership_requests
+  for each row execute function public.guard_membership_request();
 
 -- Finding every hidden exhibit opens the Secret Room by itself.
 create or replace function public.grant_secret_on_discovery()
@@ -500,6 +609,12 @@ create policy exhibits_insert on public.exhibits
     and (room_slug <> 'secret-room' or public.has_secret_access())
     and (letter_to is null or exists (select 1 from public.profiles p where p.id = letter_to and p.status = 'approved'))
   );
+
+-- Admins create the hidden pieces and the demo collection; members never can.
+drop policy if exists exhibits_admin_insert on public.exhibits;
+create policy exhibits_admin_insert on public.exhibits
+  for insert to authenticated
+  with check (public.is_admin());
 
 drop policy if exists exhibits_update on public.exhibits;
 create policy exhibits_update on public.exhibits
@@ -705,6 +820,15 @@ create policy museum_objects_delete on storage.objects
     bucket_id = 'museum'
     and ((storage.foldername(name))[1] = auth.uid()::text or public.is_admin())
   );
+
+-- ------------------------------------------------------- function grants --
+-- The trigger functions only run as triggers; nobody needs to call them.
+revoke all on function public.touch_updated_at() from public;
+revoke all on function public.handle_new_user() from public;
+revoke all on function public.guard_profile_fields() from public;
+revoke all on function public.guard_exhibit_fields() from public;
+revoke all on function public.guard_membership_request() from public;
+revoke all on function public.grant_secret_on_discovery() from public;
 
 -- ------------------------------------------------------------ housekeeping --
 -- Demo content can be removed in one statement later without touching a single
