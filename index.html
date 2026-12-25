@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>The Museum of Us</title>
+  <meta name="description" content="A collaborative digital museum where friends leave memories, art, voices, dreams and strange little things. Everyone leaves a little piece of themselves." />
+  <meta name="theme-color" content="#F8F2E7" />
+  <meta property="og:title" content="The Museum of Us" />
+  <meta property="og:description" content="Everyone leaves a little piece of themselves." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23F8F2E7'/%3E%3Cpath d='M12 47V23l20-9 20 9v24' fill='none' stroke='%23B99247' stroke-width='3' stroke-linejoin='round'/%3E%3Cpath d='M24 47V33h16v14' fill='none' stroke='%23B99247' stroke-width='3'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,300;1,400&family=Inter:wght@300;400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/base.css" />
+  <link rel="stylesheet" href="./css/components.css" />
+  <link rel="stylesheet" href="./css/rooms.css" />
+</head>
+<body>
+  <a class="skip-link" href="#view">Skip to content</a>
+
+  <header class="site-head" id="siteHead">
+    <div class="head-inner">
+      <a class="brand" href="#/" aria-label="The Museum of Us, home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" width="26" height="26"><path d="M6 31V14l14-6 14 6v17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M15 31V21h10v10" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="20" cy="6.5" r="1.4" fill="currentColor"/></svg>
+        </span>
+        <span class="brand-text">The Museum of Us</span>
+      </a>
+
+      <nav class="nav-desktop" aria-label="Main">
+        <a href="#/" data-nav="home">Home</a>
+        <a href="#/explore" data-nav="explore">Explore</a>
+        <a href="#/rooms" data-nav="rooms">Rooms</a>
+        <a href="#/add" data-nav="add">Add an exhibit</a>
+        <a href="#/members" data-nav="members">Members</a>
+        <a href="#/guestbook" data-nav="guestbook">Guestbook</a>
+      </nav>
+
+      <div class="head-right">
+        <button class="visitor-chip" id="visitorChip" type="button" aria-label="Your visitor pass">
+          <span class="visitor-dot" aria-hidden="true"></span>
+          <span class="visitor-name" id="visitorName">Visitor</span>
+        </button>
+        <button class="menu-toggle" id="menuToggle" type="button" aria-expanded="false" aria-controls="mobileMenu" aria-label="Open menu">
+          <span></span><span></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="mobile-menu" id="mobileMenu" hidden>
+    <nav aria-label="Mobile">
+      <a href="#/" data-nav="home">Home</a>
+      <a href="#/explore" data-nav="explore">Explore the museum</a>
+      <a href="#/rooms" data-nav="rooms">Exhibition rooms</a>
+      <a href="#/add" data-nav="add">Add your exhibit</a>
+      <a href="#/members" data-nav="members">Members</a>
+      <a href="#/guestbook" data-nav="guestbook">Guestbook</a>
+      <a href="#/timeline" data-nav="timeline">How we grew</a>
+    </nav>
+    <p class="mobile-menu-foot">Everyone leaves a little piece of themselves.</p>
+  </div>
+
+  <main id="view" tabindex="-1"></main>
+
+  <footer class="site-foot">
+    <div class="foot-inner">
+      <p class="foot-mark">The Museum of Us</p>
+      <p class="foot-line">Everyone leaves a little piece of themselves.</p>
+      <nav class="foot-links" aria-label="Footer">
+        <a href="#/explore">Explore</a>
+        <a href="#/rooms">Rooms</a>
+        <a href="#/add">Add an exhibit</a>
+        <a href="#/guestbook">Guestbook</a>
+        <a href="#/timeline">Timeline</a>
+      </nav>
+      <p class="foot-note">This first version keeps every contribution in your own browser. Nothing is uploaded anywhere.</p>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <dialog id="modal" class="modal"><div class="modal-body" id="modalBody"></div></dialog>
+
+  <noscript>
+    <div class="noscript">The Museum of Us needs JavaScript to open its doors.</div>
+  </noscript>
+
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.module.js" } }
+  </script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
