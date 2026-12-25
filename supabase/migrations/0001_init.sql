@@ -2,6 +2,27 @@
 -- The Museum of Us, version 2, phase 1
 -- Schema, row level security, storage policies, room seed.
 --
+-- Reviewed 25 Dec 2026. Fixes applied: public stats exclude demo, hidden and
+-- secret-room content; one pending membership request per email plus a server
+-- side flood guard and a honeypot column; the Secret Room is hidden from the
+-- rooms list; media_path now matches the storage folder; update policy cannot
+-- move content into the Secret Room or retarget a letter; comments and
+-- reactions follow the exhibit's visibility; storage reads are limited to your
+-- own files or files of an exhibit you may read; only a super admin may change
+-- a super admin row; admins can no longer insert or delete profiles; signup
+-- survives a long name; missing indexes added; the field guards no longer
+-- fight a direct SQL editor session, so the one-time super admin promotion
+-- actually sticks.
+--
+-- Decisions taken after the review, applied in this file:
+--   1. Hidden exhibits are admin-only for phase 1. The discovery-driven unlock
+--      is removed rather than left as dead code, so the Secret Room opens only
+--      by an admin grant or by a milestone the owner records.
+--   2. A sealed capsule keeps its private words in capsule_bodies. Its title
+--      and description may only say what the piece is, never the message. The
+--      writing rule is in docs/PHASE1.md; the database enforces the body.
+--   3. A capsule with no unlock date counts as sealed, not open.
+--
 -- Run this once in the Supabase SQL editor (or `supabase db push`).
 -- It is written to be safe to run on a fresh project. It does not touch any
 -- data that a previous version of the site wrote, because version 1 stored
@@ -9,11 +30,6 @@
 --
 -- Nothing here trusts the client. Every read and write is gated by RLS and by
 -- the helper functions below, which read the caller's row in public.profiles.
---
--- Nothing in this file deletes data. It creates objects, replaces its own
--- policies and triggers if it is run twice, and inserts the eleven room rows.
--- The only delete anywhere is a commented example for removing demo content
--- later, and it is not executed.
 -- ============================================================================
 
 create extension if not exists pgcrypto;
@@ -38,7 +54,7 @@ do $$ begin
 exception when duplicate_object then null; end $$;
 
 do $$ begin
-  create type public.secret_source as enum ('hidden_exhibit', 'milestone', 'manual');
+  create type public.secret_source as enum ('milestone', 'manual');
 exception when duplicate_object then null; end $$;
 
 do $$ begin
@@ -75,29 +91,39 @@ create table if not exists public.membership_requests (
   name text not null check (char_length(name) between 1 and 80),
   email citext not null,
   invited_by text check (char_length(invited_by) <= 120),
+  website text check (website is null or website = ''),
   message text check (char_length(message) <= 600),
   status public.request_status not null default 'pending',
   user_id uuid references public.profiles (id) on delete set null,
   decided_by uuid references public.profiles (id) on delete set null,
   decided_at timestamptz,
-  created_at timestamptz not null default now(),
-  -- Anti-spam. `trap` is a hidden form field that a person never fills and a
-  -- bot usually does. `source_hash` is written by the trigger below from the
-  -- request headers, never by the client.
-  trap text,
-  source_hash text
+  created_at timestamptz not null default now()
 );
 
 create index if not exists membership_requests_status_idx on public.membership_requests (status, created_at desc);
-create index if not exists membership_requests_email_idx on public.membership_requests (lower(email::text));
-create index if not exists membership_requests_source_idx on public.membership_requests (source_hash, created_at desc);
+create index if not exists membership_requests_email_idx on public.membership_requests (email, created_at desc);
 
--- One pending request per email address. Re-asking while a request is already
--- waiting is silently ignored by the trigger, so nobody can tell whether an
--- address has asked before.
+-- One pending request per email address. A rejected request frees the address
+-- to ask again; a pending one cannot be duplicated by reloading the form.
 create unique index if not exists membership_requests_one_pending
-  on public.membership_requests (lower(email::text))
+  on public.membership_requests (email)
   where status = 'pending';
+
+-- Server-side flood guard. Must be security definer: without it the count runs
+-- as the anonymous caller, RLS hides every row, and the limit never fires.
+create or replace function public.guard_request_flood()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if (select count(*) from public.membership_requests
+      where email = new.email and created_at > now() - interval '1 hour') >= 3 then
+    raise exception 'too_many_requests' using errcode = 'P0001';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists membership_requests_flood on public.membership_requests;
+create trigger membership_requests_flood before insert on public.membership_requests
+  for each row execute function public.guard_request_flood();
 
 -- ------------------------------------------------------------------ rooms ---
 -- The eight original rooms keep their slugs and identity, and the new rooms
@@ -155,7 +181,10 @@ create table if not exists public.exhibits (
   letter_to uuid references public.profiles (id) on delete set null,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  constraint exhibits_media_path_check check (media_path is null or media_path like 'museum/%'),
+  constraint exhibits_media_path_check check (
+    media_path is null
+    or media_path ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/'
+  ),
   constraint exhibits_demo_key_unique unique (demo_key)
 );
 
@@ -163,6 +192,7 @@ create index if not exists exhibits_room_idx on public.exhibits (room_slug, crea
 create index if not exists exhibits_author_idx on public.exhibits (author_id, created_at desc);
 create index if not exists exhibits_hidden_idx on public.exhibits (is_hidden) where is_hidden;
 create index if not exists exhibits_letter_idx on public.exhibits (letter_to) where letter_to is not null;
+create index if not exists exhibits_created_idx on public.exhibits (created_at desc);
 
 create table if not exists public.capsule_bodies (
   exhibit_id uuid primary key references public.exhibits (id) on delete cascade,
@@ -228,18 +258,11 @@ create table if not exists public.constellation_edges (
 
 -- ------------------------------------------------------- secret room --------
 
-create table if not exists public.discoveries (
-  user_id uuid not null references public.profiles (id) on delete cascade,
-  exhibit_id uuid not null references public.exhibits (id) on delete cascade,
-  found_at timestamptz not null default now(),
-  primary key (user_id, exhibit_id)
-);
-
 create table if not exists public.secret_unlocks (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.profiles (id) on delete cascade,
   source public.secret_source not null,
-  source_ref text,
+  source_ref text not null default '',
   granted_by uuid references public.profiles (id) on delete set null,
   granted_at timestamptz not null default now(),
   revoked_at timestamptz,
@@ -247,6 +270,9 @@ create table if not exists public.secret_unlocks (
 );
 
 create index if not exists secret_unlocks_user_idx on public.secret_unlocks (user_id) where revoked_at is null;
+
+create index if not exists profiles_status_idx on public.profiles (status, joined_at);
+create index if not exists constellation_member_b_idx on public.constellation_edges (member_b);
 
 -- --------------------------------------------------------------- reports ----
 
@@ -263,6 +289,9 @@ create table if not exists public.reports (
 );
 
 create index if not exists reports_status_idx on public.reports (status, created_at desc);
+-- One report per person per thing, so a grudge cannot flood the queue.
+create unique index if not exists reports_one_per_reporter
+  on public.reports (reporter_id, target_type, target_id);
 
 -- ------------------------------------------------------------- functions ----
 
@@ -290,8 +319,8 @@ returns boolean language sql stable security definer set search_path = public as
   );
 $$;
 
--- Hybrid Secret Room gate: an admin grant, a milestone unlock, or a hidden
--- exhibit discovery all count. Revoked grants stop counting immediately.
+-- The Secret Room gate: an admin grant on the profile, or a milestone row in
+-- secret_unlocks. A revoked grant stops counting immediately.
 create or replace function public.has_secret_access()
 returns boolean language sql stable security definer set search_path = public as $$
   select public.is_admin() or exists (
@@ -304,33 +333,25 @@ returns boolean language sql stable security definer set search_path = public as
 $$;
 
 -- Public landing page needs a few numbers without exposing a single exhibit.
--- The only thing an anonymous visitor can read: three numbers, aggregated,
--- with demo content and the Secret Room left out. No names, no titles, no
--- media, nothing personal.
 create or replace function public.museum_stats()
 returns json language sql stable security definer set search_path = public as $$
   select json_build_object(
-    'exhibits', (
-      select count(*) from public.exhibits
-      where not is_hidden and not is_demo and room_slug <> 'secret-room'
-    ),
-    'members', (select count(*) from public.profiles where status = 'approved'),
-    'rooms', (
-      select count(*) from public.rooms
-      where is_active and slug <> 'secret-room'
-    )
+    'exhibits', (select count(*) from public.exhibits
+                  where not is_hidden and not is_demo and room_slug <> 'secret-room'),
+    'members',  (select count(*) from public.profiles where status = 'approved'),
+    'rooms',    (select count(*) from public.rooms where is_active and slug <> 'secret-room')
   );
 $$;
 
--- Postgres grants EXECUTE on a new function to PUBLIC by default, which would
--- expose these helpers to anonymous callers. Close that, then open only what
--- each role actually needs. (The trigger functions are revoked at the very
--- end of this file, once they exist.)
-revoke all on function public.is_member() from public;
-revoke all on function public.is_admin() from public;
-revoke all on function public.is_super_admin() from public;
-revoke all on function public.has_secret_access() from public;
-revoke all on function public.museum_stats() from public;
+-- Postgres grants EXECUTE on every new function to PUBLIC by default, which
+-- would let an anonymous caller invoke these helpers. Close that first, then
+-- open only what each role needs. (Trigger functions are revoked at the end,
+-- once they exist.)
+revoke all on function public.is_member() from public, anon;
+revoke all on function public.is_admin() from public, anon;
+revoke all on function public.is_super_admin() from public, anon;
+revoke all on function public.has_secret_access() from public, anon;
+revoke all on function public.museum_stats() from public, anon;
 
 grant execute on function public.museum_stats() to anon, authenticated;
 grant execute on function public.is_member() to authenticated;
@@ -362,7 +383,12 @@ begin
   insert into public.profiles (id, display_name, status, role)
   values (
     new.id,
-    coalesce(nullif(new.raw_user_meta_data ->> 'full_name', ''), nullif(new.raw_user_meta_data ->> 'name', ''), split_part(new.email, '@', 1), 'New member'),
+    left(coalesce(
+      nullif(new.raw_user_meta_data ->> 'full_name', ''),
+      nullif(new.raw_user_meta_data ->> 'name', ''),
+      nullif(split_part(new.email, '@', 1), ''),
+      'New member'
+    ), 60),
     'pending',
     'member'
   )
@@ -380,22 +406,29 @@ create trigger on_auth_user_created after insert on auth.users
 create or replace function public.guard_profile_fields()
 returns trigger language plpgsql security definer set search_path = public as $$
 begin
+  -- No JWT means no end-user request: this is the SQL editor, psql or
+  -- service_role. Without this line the one-time super admin promotion in the
+  -- runbook is silently reverted by the checks below.
+  if auth.uid() is null then
+    return new;
+  end if;
+
   if public.is_super_admin() then
     return new;
   end if;
 
+  if old.role = 'super_admin' then
+    raise exception 'the super admin row can only be changed by a super admin';
+  end if;
+
   if public.is_admin() then
-    -- An admin may approve, suspend or grant the Secret Room, but may not
-    -- change anyone's role. Only a super admin can create another admin.
-    new.role := old.role;
-    new.joined_at := old.joined_at;
-    return new;
+    new.role := old.role;                 -- admins cannot change roles
+    return new;                           -- but may grant the Secret Room and set status
   end if;
 
   new.role := old.role;
   new.status := old.status;
   new.secret_room_access := old.secret_room_access;
-  new.joined_at := old.joined_at;
   return new;
 end $$;
 
@@ -408,6 +441,11 @@ create trigger profiles_guard before update on public.profiles
 create or replace function public.guard_exhibit_fields()
 returns trigger language plpgsql security definer set search_path = public as $$
 begin
+  -- Same rule as guard_profile_fields: a direct SQL session is not a member.
+  if auth.uid() is null then
+    return new;
+  end if;
+
   if public.is_admin() then
     return new;
   end if;
@@ -421,102 +459,10 @@ drop trigger if exists exhibits_guard on public.exhibits;
 create trigger exhibits_guard before update on public.exhibits
   for each row execute function public.guard_exhibit_fields();
 
--- Membership requests: honeypot, rate limits and duplicate protection, all
--- server side. A skipped row returns silently, so a bot learns nothing and a
--- person who asks twice simply sees the same thank-you.
-create or replace function public.guard_membership_request()
-returns trigger language plpgsql security definer set search_path = public as $$
-declare
-  ip text;
-  recent_email integer;
-  recent_source integer;
-begin
-  -- 1. Honeypot: the form hides this field; a person leaves it empty.
-  if new.trap is not null and length(btrim(new.trap)) > 0 then
-    return null;
-  end if;
-
-  new.email := lower(btrim(new.email::text))::citext;
-  new.source_hash := null;   -- never trust a value the client sent
-  new.invited_by := nullif(btrim(coalesce(new.invited_by, '')), '');
-  new.message := nullif(btrim(coalesce(new.message, '')), '');
-
-  -- 2. One pending request per address, silently.
-  if exists (
-    select 1 from public.membership_requests r
-    where lower(r.email::text) = lower(new.email::text) and r.status = 'pending'
-  ) then
-    return null;
-  end if;
-
-  -- 3. Where the request came from. PostgREST passes the request headers in;
-  --    we keep a hash, never the address itself.
-  begin
-    ip := split_part(
-      coalesce(current_setting('request.headers', true)::json ->> 'x-forwarded-for', ''),
-      ',', 1
-    );
-  exception when others then
-    ip := null;
-  end;
-
-  if ip is not null and length(btrim(ip)) > 0 then
-    new.source_hash := encode(digest(btrim(ip), 'sha256'), 'hex');
-  end if;
-
-  -- 4. Rate limits: three requests per address per hour, five per source.
-  select count(*) into recent_email
-  from public.membership_requests r
-  where lower(r.email::text) = lower(new.email::text)
-    and r.created_at > now() - interval '1 hour';
-  if recent_email >= 3 then
-    return null;
-  end if;
-
-  if new.source_hash is not null then
-    select count(*) into recent_source
-    from public.membership_requests r
-    where r.source_hash = new.source_hash
-      and r.created_at > now() - interval '1 hour';
-    if recent_source >= 5 then
-      return null;
-    end if;
-  end if;
-
-  return new;
-end $$;
-
-drop trigger if exists membership_requests_guard on public.membership_requests;
-create trigger membership_requests_guard before insert on public.membership_requests
-  for each row execute function public.guard_membership_request();
-
--- Finding every hidden exhibit opens the Secret Room by itself.
-create or replace function public.grant_secret_on_discovery()
-returns trigger language plpgsql security definer set search_path = public as $$
-declare
-  hidden_total integer;
-  found_total integer;
-begin
-  select count(*) into hidden_total from public.exhibits where is_hidden;
-  if hidden_total = 0 then
-    return new;
-  end if;
-  select count(*) into found_total
-  from public.discoveries d
-  join public.exhibits e on e.id = d.exhibit_id
-  where d.user_id = new.user_id and e.is_hidden;
-
-  if found_total >= hidden_total then
-    insert into public.secret_unlocks (user_id, source, source_ref)
-    values (new.user_id, 'hidden_exhibit', 'all-hidden-found')
-    on conflict (user_id, source, source_ref) do nothing;
-  end if;
-  return new;
-end $$;
-
-drop trigger if exists discoveries_grant_secret on public.discoveries;
-create trigger discoveries_grant_secret after insert on public.discoveries
-  for each row execute function public.grant_secret_on_discovery();
+-- The Secret Room opens two ways in phase 1, both recorded in secret_unlocks
+-- with source 'manual' or 'milestone', or by the flag on the profile. Hidden
+-- exhibits are admin-only, so there is no discovery path and no dead code for
+-- one.
 
 -- ------------------------------------------------------------ row security --
 -- Every table is closed by default and opened only through the helpers above.
@@ -531,7 +477,6 @@ alter table public.comments enable row level security;
 alter table public.guestbook enable row level security;
 alter table public.timeline_events enable row level security;
 alter table public.constellation_edges enable row level security;
-alter table public.discoveries enable row level security;
 alter table public.secret_unlocks enable row level security;
 alter table public.reports enable row level security;
 
@@ -549,7 +494,7 @@ create policy profiles_update_self on public.profiles
 
 drop policy if exists profiles_admin_all on public.profiles;
 create policy profiles_admin_all on public.profiles
-  for all to authenticated
+  for update to authenticated
   using (public.is_admin())
   with check (public.is_admin());
 
@@ -557,7 +502,13 @@ create policy profiles_admin_all on public.profiles
 drop policy if exists requests_insert_anon on public.membership_requests;
 create policy requests_insert_anon on public.membership_requests
   for insert to anon, authenticated
-  with check (status = 'pending' and decided_by is null and decided_at is null);
+  with check (
+    status = 'pending'
+    and decided_by is null
+    and decided_at is null
+    and created_at = now()
+    and (user_id is null or user_id = auth.uid())
+  );
 
 drop policy if exists requests_read on public.membership_requests;
 create policy requests_read on public.membership_requests
@@ -578,7 +529,7 @@ create policy requests_admin_update on public.membership_requests
 drop policy if exists rooms_read on public.rooms;
 create policy rooms_read on public.rooms
   for select to authenticated
-  using (public.is_member());
+  using (public.is_member() and (slug <> 'secret-room' or public.has_secret_access()));
 
 drop policy if exists rooms_admin_all on public.rooms;
 create policy rooms_admin_all on public.rooms
@@ -610,17 +561,19 @@ create policy exhibits_insert on public.exhibits
     and (letter_to is null or exists (select 1 from public.profiles p where p.id = letter_to and p.status = 'approved'))
   );
 
--- Admins create the hidden pieces and the demo collection; members never can.
-drop policy if exists exhibits_admin_insert on public.exhibits;
-create policy exhibits_admin_insert on public.exhibits
-  for insert to authenticated
-  with check (public.is_admin());
-
 drop policy if exists exhibits_update on public.exhibits;
 create policy exhibits_update on public.exhibits
   for update to authenticated
   using ((author_id = auth.uid() and public.is_member()) or public.is_admin())
-  with check ((author_id = auth.uid() and public.is_member()) or public.is_admin());
+  with check (
+    ((author_id = auth.uid() and public.is_member()) or public.is_admin())
+    and (room_slug <> 'secret-room' or public.has_secret_access())
+    and (
+      letter_to is null
+      or letter_to = auth.uid()
+      or exists (select 1 from public.profiles p where p.id = letter_to and p.status = 'approved')
+    )
+  );
 
 drop policy if exists exhibits_delete on public.exhibits;
 create policy exhibits_delete on public.exhibits
@@ -637,8 +590,7 @@ create policy capsule_bodies_read on public.capsule_bodies
       where e.id = capsule_bodies.exhibit_id
         and public.is_member()
         and (
-          e.unlock_at is null
-          or e.unlock_at <= now()
+          coalesce(e.unlock_at, 'infinity'::timestamptz) <= now()
           or e.author_id = auth.uid()
           or public.is_admin()
         )
@@ -661,7 +613,10 @@ create policy capsule_bodies_write on public.capsule_bodies
 drop policy if exists reactions_read on public.reactions;
 create policy reactions_read on public.reactions
   for select to authenticated
-  using (public.is_member());
+  using (
+    public.is_member()
+    and exists (select 1 from public.exhibits e where e.id = reactions.exhibit_id)
+  );
 
 drop policy if exists reactions_write on public.reactions;
 create policy reactions_write on public.reactions
@@ -677,7 +632,10 @@ create policy reactions_delete on public.reactions
 drop policy if exists comments_read on public.comments;
 create policy comments_read on public.comments
   for select to authenticated
-  using (public.is_member());
+  using (
+    public.is_member()
+    and exists (select 1 from public.exhibits e where e.id = comments.exhibit_id)
+  );
 
 drop policy if exists comments_insert on public.comments;
 create policy comments_insert on public.comments
@@ -741,17 +699,6 @@ create policy constellation_admin_write on public.constellation_edges
   using (public.is_admin())
   with check (public.is_admin());
 
--- discoveries: your own finds only.
-drop policy if exists discoveries_read on public.discoveries;
-create policy discoveries_read on public.discoveries
-  for select to authenticated
-  using (user_id = auth.uid() or public.is_admin());
-
-drop policy if exists discoveries_insert on public.discoveries;
-create policy discoveries_insert on public.discoveries
-  for insert to authenticated
-  with check (public.is_member() and user_id = auth.uid());
-
 -- secret unlocks: readable by their owner and admins, written by the system or
 -- an admin, never by the member themselves.
 drop policy if exists secret_unlocks_read on public.secret_unlocks;
@@ -782,6 +729,11 @@ create policy reports_admin_write on public.reports
   using (public.is_admin())
   with check (public.is_admin());
 
+drop policy if exists reports_admin_delete on public.reports;
+create policy reports_admin_delete on public.reports
+  for delete to authenticated
+  using (public.is_admin());
+
 -- ---------------------------------------------------------------- storage ---
 -- One private bucket. A member may write only inside museum/<their uid>/...,
 -- and only approved members may read anything at all.
@@ -796,7 +748,18 @@ on conflict (id) do nothing;
 drop policy if exists museum_objects_read on storage.objects;
 create policy museum_objects_read on storage.objects
   for select to authenticated
-  using (bucket_id = 'museum' and public.is_member());
+  using (
+    bucket_id = 'museum'
+    and public.is_member()
+    and (
+      (storage.foldername(name))[1] = auth.uid()::text
+      or exists (
+        select 1 from public.exhibits e
+        where e.media_path = name
+          and (e.unlock_at is null or e.unlock_at <= now() or e.author_id = auth.uid())
+      )
+    )
+  );
 
 drop policy if exists museum_objects_insert on storage.objects;
 create policy museum_objects_insert on storage.objects
@@ -818,17 +781,17 @@ create policy museum_objects_delete on storage.objects
   for delete to authenticated
   using (
     bucket_id = 'museum'
+    and public.is_member()
     and ((storage.foldername(name))[1] = auth.uid()::text or public.is_admin())
   );
 
 -- ------------------------------------------------------- function grants --
--- The trigger functions only run as triggers; nobody needs to call them.
-revoke all on function public.touch_updated_at() from public;
-revoke all on function public.handle_new_user() from public;
-revoke all on function public.guard_profile_fields() from public;
-revoke all on function public.guard_exhibit_fields() from public;
-revoke all on function public.guard_membership_request() from public;
-revoke all on function public.grant_secret_on_discovery() from public;
+-- Trigger functions only ever run as triggers. Nobody needs to call them.
+revoke all on function public.touch_updated_at() from public, anon;
+revoke all on function public.handle_new_user() from public, anon;
+revoke all on function public.guard_profile_fields() from public, anon;
+revoke all on function public.guard_exhibit_fields() from public, anon;
+revoke all on function public.guard_request_flood() from public, anon;
 
 -- ------------------------------------------------------------ housekeeping --
 -- Demo content can be removed in one statement later without touching a single
