@@ -20,14 +20,16 @@ To go back at any moment: open that release, use "Browse the repository at this 
   - Triggers: profile created as `pending` on signup, profile fields guarded, exhibit fields guarded, sealed capsule bodies, Secret Room unlocked automatically when every hidden exhibit has been found, `updated_at` upkeep.
   - Row level security on all thirteen tables plus storage policies for the private `museum` bucket.
   - Room seed: the eight original rooms with their identity kept, plus Our Little Things, Letters and the Secret Room.
-- `js/data/supabase-config.js`: where the project URL and publishable key are read from. No credentials in the repository, and no field for the service_role key.
+- `js/data/supabase-public.js`: the project URL and the publishable key, committed on purpose. GitHub Pages has no build step, so the browser needs the key at runtime. The publishable key is public by design: it names the project and grants nothing, because every rule is enforced by RLS in the database.
+- `js/data/supabase-config.js`: validates those settings before anything uses them, and refuses to start if the value looks like a secret (`sb_secret_`, a service_role JWT, a management token, a database connection string). A mistake fails loudly instead of leaking quietly.
 - `js/data/supabase-client.js`: the client, loaded from a CDN only when something asks for it, with magic link and Google sign-in helpers.
 - `js/data/store-supabase.js`: a read-only adapter with the same method names as `js/data/store.js`, so views can be pointed at the database later without being rewritten. Every write method throws `read_only_phase_1`.
+- `docs/PHASE1.md`: this runbook.
 
 ## What phase 1 deliberately did not do
 
-- Nothing is imported by `app.js`. The live site is untouched and still reads from the visitor's browser.
-- No credentials are stored, invented or committed.
+- Nothing is imported by `app.js`, and `index.html` has no script tag for any of it. The live site is untouched and still reads from the visitor's browser. The new files are on the server and are never requested.
+- No secret is stored, invented or committed. The only key in the repo is the publishable key, which is meant to be read by anyone.
 - No data was written to Supabase, because the project does not exist yet.
 - The 35 demo exhibits were not imported. They will be inserted with `is_demo = true` and a stable `demo_key` in phase 3, so `delete from exhibits where is_demo` removes them later without touching a real contribution.
 
@@ -48,16 +50,35 @@ where id = (select id from auth.users where email = '<her admin email>');
 
 ## What is needed from her
 
-- The project URL and the publishable (anon) key, placed in a local `config/supabase.js` that is never committed:
+The project URL and the publishable (anon) key. They go into `js/data/supabase-public.js`, which is committed and shipped, because the browser needs them at runtime:
 
 ```js
-window.MUSEUM_SUPABASE = {
+export const SUPABASE_PUBLIC = {
   url: "https://<project-ref>.supabase.co",
   anonKey: "<publishable key>"
 };
 ```
 
-That is all. No service_role key, no database password, no verification codes.
+That is all. No service_role key, no database password, no verification codes, ever.
+
+## What changes on the day reads go live
+
+One small module and eight import lines, nothing else:
+
+1. Add `js/data/index.js`, which picks the adapter:
+
+```js
+import { store as localStore } from "./store.js";
+import { storeSupabase } from "./store-supabase.js";
+import { SUPABASE } from "./supabase-config.js";
+
+export const store = SUPABASE.isConfigured ? storeSupabase : localStore;
+```
+
+2. Change the eight view modules (home, explore, rooms, room, exhibit, members, guestbook, timeline) from `import { store } from "../data/store.js"` to `import { store } from "../data/index.js"`. The method names are identical, so no view logic changes.
+3. Before that switch, the database has to be reviewed, the migration run, and the demo content imported with `is_demo = true`, otherwise the museum would open empty.
+
+Until then the switch does not exist in the repo, so the live site cannot half-migrate by accident.
 
 ## Decisions recorded from her review
 
