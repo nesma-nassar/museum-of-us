@@ -45,14 +45,20 @@ function toExhibit(row, reactionRows) {
     if (!reactions[r.kind]) reactions[r.kind] = [];
     reactions[r.kind].push(r.user_id);
   });
+  const isDemo = Boolean(row.is_demo);
   return {
     id: row.id,
     title: row.title,
     roomId: row.room_slug,
     description: row.description || "",
     creatorId: row.author_id,
-    creatorName: (row.author && row.author.display_name) || "A member",
-    anonymous: !row.author_id,
+    /* Demo pieces say so in the attribution itself, so a sample can never be
+       mistaken for something a member left. */
+    creatorName: isDemo
+      ? "The Museum, demo exhibit"
+      : (row.author && row.author.display_name) || "A member",
+    anonymous: !isDemo && !row.author_id,
+    demo: isDemo,
     media: row.media_path
       ? [{ kind: row.kind === "video" ? "video" : row.kind === "audio" ? "audio" : "image", path: row.media_path, mime: row.media_mime }]
       : [],
@@ -60,7 +66,7 @@ function toExhibit(row, reactionRows) {
     reactions,
     comments: [],
     hidden: row.is_hidden,
-    seed: row.is_demo,
+    seed: isDemo,
     unlockAt: row.unlock_at,
     createdAt: row.created_at
   };
