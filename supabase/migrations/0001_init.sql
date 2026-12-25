@@ -559,6 +559,8 @@ create policy exhibits_insert on public.exhibits
     and exists (select 1 from public.rooms r where r.slug = room_slug and r.is_active)
     and (room_slug <> 'secret-room' or public.has_secret_access())
     and (letter_to is null or exists (select 1 from public.profiles p where p.id = letter_to and p.status = 'approved'))
+    and (media_path is null or media_path like (auth.uid()::text || '/%'))
+    and (poster_path is null or poster_path like (auth.uid()::text || '/%'))
   );
 
 drop policy if exists exhibits_update on public.exhibits;
@@ -573,6 +575,8 @@ create policy exhibits_update on public.exhibits
       or letter_to = auth.uid()
       or exists (select 1 from public.profiles p where p.id = letter_to and p.status = 'approved')
     )
+    and (media_path is null or media_path like (auth.uid()::text || '/%') or public.is_admin())
+    and (poster_path is null or poster_path like (auth.uid()::text || '/%') or public.is_admin())
   );
 
 drop policy if exists exhibits_delete on public.exhibits;
