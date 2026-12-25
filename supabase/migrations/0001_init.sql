@@ -755,8 +755,17 @@ create policy museum_objects_read on storage.objects
       (storage.foldername(name))[1] = auth.uid()::text
       or exists (
         select 1 from public.exhibits e
-        where e.media_path = name
-          and (e.unlock_at is null or e.unlock_at <= now() or e.author_id = auth.uid())
+        where (e.media_path = name or e.poster_path = name)
+          and public.is_member()
+          and (not e.is_hidden or e.author_id = auth.uid() or public.is_admin())
+          and (e.room_slug <> 'secret-room' or public.has_secret_access())
+          and (e.letter_to is null or e.letter_to = auth.uid() or e.author_id = auth.uid() or public.is_admin())
+          and (
+            e.kind <> 'capsule'
+            or e.author_id = auth.uid()
+            or public.is_admin()
+            or coalesce(e.unlock_at, 'infinity'::timestamptz) <= now()
+          )
       )
     )
   );
